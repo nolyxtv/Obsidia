@@ -2,7 +2,7 @@
 use crate::com::*;
 use crate::icones::{self, Demande};
 use crate::logique::*;
-use crate::partage::{Partage, Vivant};
+use crate::partage::{Boite, Partage, Vivant};
 use crate::processus::Noms;
 use obsidia_core::{Etat, General};
 use std::collections::{HashMap, HashSet};
@@ -66,6 +66,8 @@ struct Moteur {
     presence: Presence,
     erreur: Option<&'static str>,
     relecture: Instant,
+    /// Rien n'est rouvert avant cet instant.
+    pause: Instant,
     cretes: Instant,
     dernier_son: Option<Instant>,
 }
@@ -76,7 +78,7 @@ impl Moteur {
         Self {
             partage, icones, icones_demandees: HashSet::new(), noms: Noms::default(), sorties: Vec::new(), general: None,
             enumerateur: None, consignes: HashMap::new(), consigne_generale: Consigne::default(), presence: Presence::default(),
-            erreur: None, relecture: maintenant, cretes: maintenant, dernier_son: None,
+            erreur: None, relecture: maintenant, pause: maintenant, cretes: maintenant, dernier_son: None,
         }
     }
 
@@ -85,22 +87,35 @@ impl Moteur {
         loop {
             let b = self.partage.attendre(echeance);
             if self.partage.arrete() { return }
-            // Les commandes d'abord : elles visent la sortie que l'utilisateur voyait.
-            let mut douteux = !self.executer(&b.commandes);
-            if b.niveaux { douteux |= !self.relire_modifies() }
-
-            let maintenant = Instant::now();
-            let periodique = maintenant >= self.relecture;
-            if periodique || b.topologie || b.sessions || douteux {
-                let suite = if b.topologie || b.sessions || douteux { RELECTURE_APRES_SIGNAL } else { RELECTURE };
-                self.relecture = maintenant + match self.synchroniser(b.topologie) {
-                    Ok(complet) => if complet { suite } else { REPRISE },
-                    Err(_) => { self.fermer(); REPRISE }
-                };
-            }
-            self.lire_cretes(maintenant);
-            echeance = self.publier(maintenant, b.reveil_du);
+            echeance = self.tour(b);
         }
+    }
+
+    /// Traite ce qui attend et renvoie le moment du prochain travail sans signal.
+    fn tour(&mut self, b: Boite) -> Instant {
+        // Les commandes d'abord : elles visent la sortie que l'utilisateur voyait.
+        let mut douteux = !self.executer(&b.commandes);
+        if b.niveaux { douteux |= !self.relire_modifies() }
+
+        let maintenant = Instant::now();
+        let signale = b.topologie || b.sessions || b.rouvrir || douteux;
+        // Retient les derniers niveaux avant de retirer les sessions terminées.
+        if b.niveaux && signale { self.publier(maintenant, false); }
+        if b.rouvrir {
+            // Le service audio s'arrête : ce qu'on rouvrirait aussitôt mourrait avec lui.
+            self.fermer();
+            self.pause = maintenant + REPRISE;
+            self.relecture = self.pause;
+        }
+        if maintenant >= self.pause && (signale || maintenant >= self.relecture) {
+            let suite = if signale { RELECTURE_APRES_SIGNAL } else { RELECTURE };
+            self.relecture = maintenant + match self.synchroniser(b.topologie) {
+                Ok(complet) => if complet { suite } else { REPRISE },
+                Err(_) => { self.fermer(); REPRISE }
+            };
+        }
+        self.lire_cretes(maintenant);
+        self.publier(maintenant, b.reveil_du)
     }
 
     fn sessions(&mut self) -> impl Iterator<Item = &mut Session> { self.sorties.iter_mut().flat_map(|s| &mut s.sessions) }
@@ -127,7 +142,16 @@ impl Moteur {
     fn relire_modifies(&mut self) -> bool {
         let mut ok = self.general.as_mut().is_none_or(|g| g.relire_si_modifie().is_ok());
         for s in self.sessions() { ok &= s.relire_si_modifie().is_ok() }
+        self.annuler_consignes();
         ok
+    }
+
+    /// Un changement fait hors d'Obsidia, sur n'importe quelle session, l'emporte sur nos demandes.
+    fn annuler_consignes(&mut self) {
+        for s in self.sorties.iter_mut().flat_map(|s| &mut s.sessions) {
+            let change = s.prendre_externe();
+            if let Some(c) = self.consignes.get_mut(&s.qui.cle) { c.annuler(change) }
+        }
     }
 
     /// Remet sorties, volume général et sessions en accord avec Windows. Faux si une partie n'a pas
@@ -171,10 +195,20 @@ impl Moteur {
         }
         self.erreur = if self.general.is_some() { None } else if presentes.is_empty() { Some(AUCUNE_SORTIE) } else { Some(SERVICE_MUET) };
 
-        let (partage, noms, consignes) = (&self.partage, &mut self.noms, &self.consignes);
+        self.sorties.iter_mut().for_each(Sortie::rafraichir);
+        self.annuler_consignes();
+        let vivantes: HashSet<String> = self.sessions().map(|s| s.qui.cle.clone()).collect();
+        let maintenant = Instant::now();
+        let (partage, noms, consignes, presence) = (&self.partage, &mut self.noms, &self.consignes, &self.presence);
         self.sorties.retain_mut(|sortie| {
-            let r = sortie.synchroniser(partage, noms, |s| {
-                if let Some(c) = consignes.get(&s.qui.cle) { _ = s.aligner(c.reglage()) }
+            // Une session qui apparaît reçoit, une seule fois, la dernière demande de l'utilisateur ;
+            // à défaut, si l'application vient d'être relancée, le niveau qu'elle avait.
+            let r = sortie.decouvrir(partage, noms, |s| {
+                let cle = &s.qui.cle;
+                if !partage.autorise(Some(cle)) { return }
+                let demande = consignes.get(cle).map(Consigne::reglage).unwrap_or_default();
+                let ancien = if vivantes.contains(cle) { Reglage::default() } else { presence.dernier(cle, maintenant) };
+                _ = s.aligner(demande.ou(ancien));
             });
             complet &= r.is_ok();
             r.is_ok()
@@ -216,17 +250,20 @@ impl Moteur {
     fn publier(&mut self, maintenant: Instant, reveil_du: bool) -> Instant {
         let mut echeance = self.relecture;
         let mut avancer = |e: Option<Instant>| if let Some(e) = e { echeance = echeance.min(e) };
-        let mut pistes = regrouper(self.sorties.iter().flat_map(|s| &s.sessions).map(Session::lue));
+        let mut pistes = regrouper(self.sorties.iter().flat_map(|s| {
+            let defaut = self.general.as_ref().is_some_and(|g| g.id == s.id);
+            s.sessions.iter().map(move |x| x.lue(defaut))
+        }));
         if pistes.iter().any(|p| p.active) { avancer(Some(self.cretes)) }
         for p in &mut pistes {
-            if let Some(c) = self.consignes.get_mut(&p.cle) {
+            if let Some(c) = self.consignes.get(&p.cle) {
                 let (n, e) = c.resoudre(p.niveau, maintenant);
                 p.niveau = n;
                 avancer(e);
             }
         }
         avancer(self.presence.completer(&mut pistes, maintenant));
-        let consigne = &mut self.consigne_generale;
+        let consigne = &self.consigne_generale;
         let general = self.general.as_ref().map(|g| {
             let (niveau, e) = consigne.resoudre(g.niveau, maintenant);
             avancer(e);
@@ -240,6 +277,8 @@ impl Moteur {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commun::{ma_cle, Flux};
+    use obsidia_core::Commande;
 
     /// Temps CPU de ce thread.
     fn cpu() -> Duration {
@@ -250,11 +289,62 @@ mod tests {
         Duration::from_nanos(t[2..].iter().map(|f| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) * 100).sum())
     }
 
+    /// Moteur piloté à la main, qui ne peut écrire que sur la session de ce processus de test.
+    fn moteur(seule_cle: &str) -> Moteur {
+        Moteur::new(Arc::new(Partage::new(Box::new(|| {}), Some(seule_cle.into()))), std::sync::mpsc::channel().0)
+    }
+
+    #[test]
+    fn commande_egale_a_une_lecture_perimee() {
+        let _mta = Mta::entrer().unwrap();
+        let Some(f) = Flux::essayer(0xE1) else { return };
+        let cle = ma_cle();
+        let mut m = moteur(&cle);
+        m.tour(Boite::default());
+        let demander = |m: &mut Moteur, v| {
+            m.partage.envoyer(Commande::Volume { cle: cle.clone(), volume: v });
+            let b = m.partage.attendre(Instant::now());
+            assert!(!b.commandes.est_vide());
+            m.tour(b);
+        };
+        demander(&mut m, 0.5);
+        assert_eq!(f.volume(), 0.5);
+        // Changement extérieur dont la notification n'a pas encore été traitée.
+        f.regler_dehors(0.9, true);
+        m.partage.envoyer(Commande::Muet { cle: cle.clone(), muet: false });
+        demander(&mut m, 0.5);
+        assert_eq!((f.volume(), f.muet()), (0.5, false));
+    }
+
+    /// Arrêt du service simulé : on ferme et rouvre nos propres objets, en lecture seule.
+    #[test]
+    fn arret_du_service_tout_est_rouvert() {
+        let _mta = Mta::entrer().unwrap();
+        if Flux::essayer(0xE2).is_none() { return }
+        let mut m = moteur("");
+        m.tour(Boite::default());
+        assert!(m.enumerateur.is_some() && !m.sorties.is_empty());
+        let avant = Instant::now();
+        m.tour(Boite { rouvrir: true, ..Default::default() });
+        assert!(m.enumerateur.is_none() && m.sorties.is_empty() && m.general.is_none());
+        assert_eq!(m.partage.etat().erreur.as_deref(), Some(SERVICE_MUET));
+        assert!(m.relecture >= avant + REPRISE);
+        // Les autres notifications de l'arrêt ne rouvrent rien trop tôt.
+        let echeance = m.tour(Boite { topologie: true, sessions: true, ..Default::default() });
+        assert!(m.sorties.is_empty() && echeance <= m.pause);
+        // Fin de la pause.
+        m.pause = Instant::now();
+        m.relecture = m.pause;
+        m.tour(Boite::default());
+        assert!(m.enumerateur.is_some() && !m.sorties.is_empty());
+        assert_eq!(m.partage.etat().erreur, None);
+    }
+
     /// Mesure en lecture seule, à lancer à la main : `cargo test --release -- --ignored --nocapture cout`.
     #[test]
     #[ignore = "mesure"]
     fn cout() {
-        let partage = Arc::new(Partage::new(Box::new(|| {})));
+        let partage = Arc::new(Partage::new(Box::new(|| {}), Some(String::new())));
         let _mta = Mta::entrer().unwrap();
         let mut m = Moteur::new(partage.clone(), std::sync::mpsc::channel().0);
         let t = Instant::now();

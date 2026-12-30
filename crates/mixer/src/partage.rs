@@ -21,6 +21,8 @@ pub struct Boite {
     pub topologie: bool,
     /// Session créée ou terminée.
     pub sessions: bool,
+    /// Le service audio s'arrête : plus aucun objet COM n'est fiable.
+    pub rouvrir: bool,
     /// Volume, sourdine ou activité modifiés.
     pub niveaux: bool,
     /// `envoyer` a déjà modifié l'état visible : il reste à prévenir l'interface.
@@ -29,7 +31,7 @@ pub struct Boite {
 
 impl Boite {
     fn est_vide(&self) -> bool {
-        !(self.topologie || self.sessions || self.niveaux || self.reveil_du) && self.commandes.est_vide()
+        !(self.topologie || self.sessions || self.rouvrir || self.niveaux || self.reveil_du) && self.commandes.est_vide()
     }
 }
 
@@ -39,6 +41,8 @@ pub struct Partage {
     cloche: Condvar,
     icones: Mutex<HashMap<String, Arc<Icone>>>,
     reveil: Box<dyn Fn() + Send + Sync>,
+    /// Seule piste sur laquelle on a le droit d'écrire, pour les essais ; None = aucune limite.
+    seule_cle: Option<String>,
     arret: AtomicBool,
     vivants: Mutex<usize>,
     fin: Condvar,
@@ -60,10 +64,10 @@ impl Drop for Vivant {
 }
 
 impl Partage {
-    pub fn new(reveil: Box<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(reveil: Box<dyn Fn() + Send + Sync>, seule_cle: Option<String>) -> Self {
         Self {
             etat: Default::default(), boite: Default::default(), cloche: Condvar::new(), icones: Default::default(),
-            reveil, arret: AtomicBool::new(false), vivants: Mutex::new(0), fin: Condvar::new(),
+            reveil, seule_cle, arret: AtomicBool::new(false), vivants: Mutex::new(0), fin: Condvar::new(),
         }
     }
 
@@ -82,7 +86,15 @@ impl Partage {
         self.reveiller();
     }
 
+    /// Peut-on écrire sur cette piste (None : volume général) ?
+    pub fn autorise(&self, cle: Option<&str>) -> bool { self.seule_cle.is_none() || self.seule_cle.as_deref() == cle }
+
     pub fn envoyer(&self, c: Commande) {
+        let cle = match &c {
+            Commande::Volume { cle, .. } | Commande::Muet { cle, .. } => Some(cle.as_str()),
+            Commande::VolumeGeneral(_) | Commande::MuetGeneral(_) => None,
+        };
+        if !self.autorise(cle) { return }
         let mut etat = verrou(&self.etat);
         let mut boite = verrou(&self.boite);
         let Some(change) = boite.commandes.accepter(c, Arc::make_mut(&mut etat)) else { return };
@@ -149,7 +161,7 @@ mod tests {
     #[test]
     fn publication_et_reveils() {
         let n = Arc::new(AtomicUsize::new(0));
-        let p = Arc::new(Partage::new(Box::new({ let n = n.clone(); move || { n.fetch_add(1, Ordering::SeqCst); } })));
+        let p = Arc::new(Partage::new(Box::new({ let n = n.clone(); move || { n.fetch_add(1, Ordering::SeqCst); } }), None));
         p.publier(etat(0.5), false);
         p.publier(etat(0.5), false);
         assert_eq!(n.load(Ordering::SeqCst), 1);
@@ -169,8 +181,17 @@ mod tests {
     }
 
     #[test]
+    fn essais_limites_a_une_piste() {
+        let p = Partage::new(Box::new(|| {}), Some("essai.exe".into()));
+        p.publier(etat(0.5), false);
+        p.envoyer(Commande::VolumeGeneral(0.1));
+        assert_eq!(volume(&p), 0.5);
+        assert!(p.autorise(Some("essai.exe")) && !p.autorise(Some("chrome.exe")) && !p.autorise(None));
+    }
+
+    #[test]
     fn verrou_empoisonne_et_reveil_qui_panique() {
-        let p = Arc::new(Partage::new(Box::new(|| panic!("interface"))));
+        let p = Arc::new(Partage::new(Box::new(|| panic!("interface")), None));
         p.publier(etat(0.5), false);
         for _ in 0..2 {
             let q = p.clone();

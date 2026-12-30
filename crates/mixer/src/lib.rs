@@ -14,6 +14,9 @@ mod logique;
 mod moteur;
 mod partage;
 mod processus;
+#[cfg(test)]
+#[path = "../tests/commun/mod.rs"]
+mod commun;
 
 use obsidia_core::{Commande, Etat};
 use partage::Partage;
@@ -33,8 +36,17 @@ pub struct Mixeur { partage: Arc<Partage> }
 impl Mixeur {
     /// `reveil` est appelé quand l'état change (l'interface y demande un nouveau rendu).
     /// Il est toujours appelé depuis un thread du moteur, sans aucun verrou tenu.
-    pub fn demarrer(reveil: impl Fn() + Send + Sync + 'static) -> Self {
-        let partage = Arc::new(Partage::new(Box::new(reveil)));
+    pub fn demarrer(reveil: impl Fn() + Send + Sync + 'static) -> Self { Self::lancer(Box::new(reveil), None) }
+
+    /// Pour les essais sur une vraie machine : n'écrit jamais ailleurs que sur `seule_cle`, même
+    /// de lui-même. Une clé vide donne un moteur en lecture seule.
+    #[doc(hidden)]
+    pub fn demarrer_limite(reveil: impl Fn() + Send + Sync + 'static, seule_cle: &str) -> Self {
+        Self::lancer(Box::new(reveil), Some(seule_cle.into()))
+    }
+
+    fn lancer(reveil: Box<dyn Fn() + Send + Sync>, seule_cle: Option<String>) -> Self {
+        let partage = Arc::new(Partage::new(reveil, seule_cle));
         moteur::lancer(&partage);
         Self { partage }
     }

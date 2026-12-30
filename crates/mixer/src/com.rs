@@ -1,7 +1,7 @@
 //! Objets COM de Core Audio. Tout vit et meurt dans le thread du moteur ; seules les
 //! notifications arrivent d'autres threads, et elles se contentent de lever un drapeau.
-use crate::logique::{borner, borner_crete, proches, Reglage, SessionLue};
-use crate::partage::Partage;
+use crate::logique::{borner, borner_crete, proches, Ecriture, Reglage, SessionLue};
+use crate::partage::{Boite, Partage};
 use crate::processus::{Identite, Noms};
 use obsidia_core::Niveau;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
@@ -59,6 +59,11 @@ impl IAudioSessionNotification_Impl for SuiviCreations_Impl {
     fn OnSessionCreated(&self, _: Ref<IAudioSessionControl>) -> Result<()> { self.0.signaler(|b| b.sessions = true); Ok(()) }
 }
 
+/// L'arrêt du service audio condamne tout ce qui est ouvert ; les autres raisons, une seule session.
+fn signaler_deconnexion(b: &mut Boite, raison: AudioSessionDisconnectReason) {
+    if raison == DisconnectReasonServerShutdown { b.rouvrir = true } else { b.sessions = true }
+}
+
 struct Drapeaux { etat: AtomicI32, niveau_modifie: AtomicBool }
 
 #[implement(IAudioSessionEvents)]
@@ -80,9 +85,9 @@ impl IAudioSessionEvents_Impl for SuiviSession_Impl {
         self.partage.signaler(|b| if etat == AudioSessionStateExpired { b.sessions = true } else { b.niveaux = true });
         Ok(())
     }
-    fn OnSessionDisconnected(&self, _: AudioSessionDisconnectReason) -> Result<()> {
+    fn OnSessionDisconnected(&self, raison: AudioSessionDisconnectReason) -> Result<()> {
         self.drapeaux.etat.store(AudioSessionStateExpired.0, SeqCst);
-        self.partage.signaler(|b| b.sessions = true);
+        self.partage.signaler(|b| signaler_deconnexion(b, raison));
         Ok(())
     }
 }
@@ -175,8 +180,12 @@ impl VolumeGeneral {
 
     pub fn regler(&mut self, r: Reglage) -> Result<()> {
         unsafe {
-            if let Some(v) = r.volume { self.volume.SetMasterVolumeLevelScalar(v, &ORIGINE)? }
-            if let Some(m) = r.muet { self.volume.SetMute(m, &ORIGINE)? }
+            for e in r.ecritures() {
+                match e {
+                    Ecriture::Volume(v) => self.volume.SetMasterVolumeLevelScalar(v, &ORIGINE)?,
+                    Ecriture::Muet(m) => self.volume.SetMute(m, &ORIGINE)?,
+                }
+            }
         }
         self.relire()
     }
@@ -204,12 +213,13 @@ impl Sortie {
         }
     }
 
-    /// Met la liste à jour en gardant les sessions déjà connues. `nouvelle` est appelé pour
-    /// chaque session qui apparaît, avant qu'elle soit visible.
-    pub fn synchroniser(&mut self, partage: &Arc<Partage>, noms: &mut Noms, mut nouvelle: impl FnMut(&mut Session)) -> Result<()> {
+    /// Relit les sessions connues et retire les mortes. À faire avant `decouvrir` : une session
+    /// rouverte peut reprendre le même identifiant.
+    pub fn rafraichir(&mut self) { self.sessions.retain_mut(Session::rafraichir) }
+
+    /// Ajoute les sessions apparues. `nouvelle` est appelé pour chacune, avant qu'elle soit visible.
+    pub fn decouvrir(&mut self, partage: &Arc<Partage>, noms: &mut Noms, mut nouvelle: impl FnMut(&mut Session)) -> Result<()> {
         unsafe {
-            // D'abord les sessions mortes : une session rouverte peut reprendre le même identifiant.
-            self.sessions.retain_mut(Session::rafraichir);
             let liste = self.api.GetSessionEnumerator()?;
             let mut presentes = Vec::new();
             for i in 0..liste.GetCount()? {
@@ -236,6 +246,8 @@ pub struct Session {
     id: String,
     pub qui: Identite,
     niveau: Niveau,
+    /// Changements venus de l'extérieur, pas encore pris en compte par le moteur.
+    externe: Reglage,
     crete: f32,
     controle: IAudioSessionControl2,
     volume: ISimpleAudioVolume,
@@ -254,8 +266,9 @@ impl Session {
         let drapeaux = Arc::new(Drapeaux { etat: AtomicI32::new(controle.GetState()?.0), niveau_modifie: AtomicBool::new(false) });
         let suivi: IAudioSessionEvents = SuiviSession { partage: partage.clone(), drapeaux: drapeaux.clone() }.into();
         controle.RegisterAudioSessionNotification(&suivi)?;
-        let mut s = Self { id, qui, niveau: Niveau { volume: 1.0, muet: false }, crete: 0.0, controle, volume, metre, suivi, drapeaux };
+        let mut s = Self { id, qui, niveau: Niveau { volume: 1.0, muet: false }, externe: Reglage::default(), crete: 0.0, controle, volume, metre, suivi, drapeaux };
         s.relire()?;
+        s.externe = Reglage::default();
         Ok(s)
     }
 
@@ -270,44 +283,65 @@ impl Session {
     pub fn active(&self) -> bool { self.drapeaux.etat.load(SeqCst) == AudioSessionStateActive.0 }
 
     fn relire(&mut self) -> Result<()> {
-        self.niveau = unsafe { Niveau { volume: borner(self.volume.GetMasterVolume()?).unwrap_or(0.0), muet: self.volume.GetMute()?.as_bool() } };
+        let lu = unsafe { Niveau { volume: borner(self.volume.GetMasterVolume()?).unwrap_or(0.0), muet: self.volume.GetMute()?.as_bool() } };
+        self.externe = Reglage::ecart(self.niveau, lu).ou(self.externe);
+        self.niveau = lu;
         Ok(())
     }
     pub fn relire_si_modifie(&mut self) -> Result<()> { if self.drapeaux.niveau_modifie.swap(false, SeqCst) { self.relire() } else { Ok(()) } }
 
-    /// N'écrit que ce qui diffère.
+    pub fn prendre_externe(&mut self) -> Reglage { std::mem::take(&mut self.externe) }
+
+    /// Écrit toujours, même une valeur qu'on croit déjà en place : la dernière lecture peut être
+    /// périmée, un changement extérieur étant peut-être encore en route.
     pub fn regler(&mut self, r: Reglage) -> Result<()> {
         unsafe {
-            if let Some(v) = r.volume.filter(|v| *v != self.niveau.volume) {
-                self.volume.SetMasterVolume(v, &ORIGINE)?;
-                self.niveau.volume = v;
-            }
-            if let Some(m) = r.muet.filter(|m| *m != self.niveau.muet) {
-                self.volume.SetMute(m, &ORIGINE)?;
-                self.niveau.muet = m;
+            for e in r.ecritures() {
+                match e {
+                    Ecriture::Volume(v) => { self.volume.SetMasterVolume(v, &ORIGINE)?; self.niveau.volume = v }
+                    Ecriture::Muet(m) => { self.volume.SetMute(m, &ORIGINE)?; self.niveau.muet = m }
+                }
             }
         }
         Ok(())
     }
 
-    /// Aligne une session qui vient d'apparaître sur la dernière demande de l'utilisateur.
+    /// Aligne une session qui vient d'apparaître, donc d'être lue ; n'écrit que ce qui diffère.
     pub fn aligner(&mut self, r: Reglage) -> Result<()> {
-        self.regler(Reglage { volume: r.volume.filter(|v| !proches(*v, self.niveau.volume)), muet: r.muet })
+        self.regler(Reglage { volume: r.volume.filter(|v| !proches(*v, self.niveau.volume)), muet: r.muet.filter(|m| *m != self.niveau.muet) })
     }
 
     pub fn lire_crete(&mut self) {
         self.crete = if self.active() { unsafe { self.metre.GetPeakValue() }.map_or(0.0, borner_crete) } else { 0.0 }
     }
 
-    pub fn lue(&self) -> SessionLue {
+    pub fn lue(&self, defaut: bool) -> SessionLue {
         let active = self.active();
         SessionLue {
             cle: self.qui.cle.clone(), nom: self.qui.nom.clone(), exe: self.qui.exe.clone(), niveau: self.niveau,
-            crete: if active { self.crete } else { 0.0 }, active,
+            crete: if active { self.crete } else { 0.0 }, active, defaut,
         }
     }
     pub fn crete(&self) -> f32 { self.crete }
 }
 impl Drop for Session {
     fn drop(&mut self) { unsafe { _ = self.controle.UnregisterAudioSessionNotification(&self.suivi) } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seul_l_arret_du_service_fait_tout_rouvrir() {
+        for (raison, attendu) in [
+            (DisconnectReasonServerShutdown, (true, false)), (DisconnectReasonDeviceRemoval, (false, true)),
+            (DisconnectReasonFormatChanged, (false, true)), (DisconnectReasonSessionLogoff, (false, true)),
+            (DisconnectReasonSessionDisconnected, (false, true)), (DisconnectReasonExclusiveModeOverride, (false, true)),
+        ] {
+            let mut b = Boite::default();
+            signaler_deconnexion(&mut b, raison);
+            assert_eq!((b.rouvrir, b.sessions), attendu, "{raison:?}");
+        }
+    }
 }

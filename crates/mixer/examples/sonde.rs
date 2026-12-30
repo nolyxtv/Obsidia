@@ -25,7 +25,7 @@ fn main() {
     let planche = args.next();
     let reveils = Arc::new(AtomicU32::new(0));
     let t = Instant::now();
-    let m = Mixeur::demarrer({ let r = reveils.clone(); move || { r.fetch_add(1, Ordering::Relaxed); } });
+    let m = Mixeur::demarrer_limite({ let r = reveils.clone(); move || { r.fetch_add(1, Ordering::Relaxed); } }, "");
     while m.etat() == Default::default() && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(1)) }
     println!("premier état en {:?}", t.elapsed());
     std::thread::sleep(Duration::from_secs(1));
