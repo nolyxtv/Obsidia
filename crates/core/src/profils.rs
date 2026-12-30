@@ -1,7 +1,8 @@
 //! Profils : des niveaux enregistrés par application, et leur stockage.
 //!
 //! Règles de suivi (voir [`Profils::suivre`]) :
-//! - un état avec `erreur` n'apprend rien : il est ignoré ;
+//! - un état avec `erreur`, ou sans volume général (l'état initial du moteur, avant sa
+//!   première lecture), n'apprend rien : il est ignoré ;
 //! - une application n'est considérée comme partie qu'après [`DELAI_ABSENCE`] d'absence,
 //!   constatée par des états sans erreur. Une liste vide ou incomplète pendant un instant
 //!   (changement de sortie audio, par exemple) n'écrase donc aucun réglage manuel ;
@@ -15,7 +16,7 @@ use std::{
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Longueur maximale d'un nom, en caractères.
@@ -104,8 +105,8 @@ impl Profils {
     /// d'apparaître selon le profil actif, sans jamais écraser un réglage manuel ensuite.
     ///
     /// Une application absente moins de [`DELAI_ABSENCE`] n'est pas réglée à son retour, et
-    /// les états avec erreur sont ignorés. Le premier état utile après un chargement ne fait
-    /// que noter les applications présentes.
+    /// les états avec erreur ou sans volume général sont ignorés. Le premier état utile après
+    /// un chargement ne fait que noter les applications présentes.
     pub fn suivre(&mut self, etat: &Etat) -> Vec<Commande> { self.suivre_a(etat, Instant::now()) }
 
     fn suivre_a(&mut self, etat: &Etat, maintenant: Instant) -> Vec<Commande> {
@@ -113,7 +114,7 @@ impl Profils {
         self.vues.retain(|_, absente| !absente.is_some_and(ecoule));
         if !self.amorce && self.vide_depuis.is_some_and(ecoule) { self.amorce = true; }
 
-        if etat.erreur.is_some() {
+        if etat.erreur.is_some() || etat.general.is_none() {
             // On ne sait plus qui est là : les absences non confirmées repartent de zéro.
             self.vues.values_mut().for_each(|absente| *absente = None);
             self.vide_depuis = None;
@@ -255,9 +256,11 @@ impl Stockage {
             Lecture::Absent => (Profils::default(), None),
             Lecture::Bon(valeur) => {
                 let (profils, nettoye) = interpreter(&valeur);
-                (profils, nettoye.then(|| {
-                    "Certains réglages des profils n'étaient pas valides et ont été corrigés.".into()
-                }))
+                (profils, nettoye.then(|| format!(
+                    "Certains réglages des profils n'étaient pas valides et ont été corrigés. Avant \
+                     le prochain enregistrement, le fichier d'origine sera copié sous le nom « {} ».",
+                    nom_de_copie(dossier)
+                )))
             }
             Lecture::Futur => vide(version_future()),
             Lecture::Corrompu => vide(match mettre_de_cote(dossier) {
@@ -273,7 +276,8 @@ impl Stockage {
     }
 
     /// Écrit un fichier temporaire puis remplace l'ancien. N'écrase jamais un fichier abîmé,
-    /// non lu, ou écrit par une version plus récente.
+    /// non lu, ou écrit par une version plus récente. Un fichier dont le contenu a été corrigé
+    /// au chargement est d'abord copié.
     pub fn enregistrer(&self, p: &Profils) -> Result<(), String> {
         let dossier = match &self.lieu {
             Lieu::Aucun => return Ok(()),
@@ -284,17 +288,24 @@ impl Stockage {
             format!("Impossible d'enregistrer les profils dans « {} » ({}).", dossier.display(), raison(&e))
         };
         fs::create_dir_all(dossier).map_err(echec)?;
-        match lire(&dossier.join(FICHIER)) {
-            Lecture::Absent => {}
-            Lecture::Bon(_) if !self.non_lu.load(Ordering::Relaxed) => {}
-            Lecture::Bon(_) | Lecture::Corrompu => { mettre_de_cote(dossier).map_err(echec)?; }
+        let copier = match lire(&dossier.join(FICHIER)) {
+            Lecture::Absent => false,
+            Lecture::Bon(valeur) => self.non_lu.load(Ordering::Relaxed) || interpreter(&valeur).1,
+            Lecture::Corrompu => true,
             Lecture::Futur => return Err(version_future()),
             Lecture::Illisible(e) => return Err(echec(e)),
-        }
+        };
         let contenu = Contenu { version: VERSION, actif: p.actif, profils: &p.liste };
         let octets = serde_json::to_vec_pretty(&contenu).map_err(|e| echec(e.into()))?;
-        ecrire(dossier, &octets).map_err(echec)?;
+        // L'original reste en place jusqu'au remplacement : un échec ne fait rien perdre.
+        let copie = if copier { Some(garder_copie(dossier).map_err(echec)?) } else { None };
+        if let Err(e) = ecrire(dossier, &octets) {
+            // L'original est intact : inutile d'accumuler une copie à chaque nouvel essai.
+            if let Some(copie) = copie { let _ = fs::remove_file(copie); }
+            return Err(echec(e));
+        }
         self.non_lu.store(false, Ordering::Relaxed);
+        supprimer_orphelins(dossier);
         Ok(())
     }
 }
@@ -345,16 +356,59 @@ fn lire(chemin: &Path) -> Lecture {
     }
 }
 
+/// Premier nom libre pour conserver l'ancien fichier.
+fn nom_de_copie(dossier: &Path) -> String {
+    let mut n = 1u64;
+    loop {
+        let nom = format!("profils.abime-{n}.json");
+        if fs::symlink_metadata(dossier.join(&nom)).is_err() { return nom; }
+        n += 1;
+    }
+}
+
 /// Renomme le fichier vers un nom libre et rend ce nom.
 fn mettre_de_cote(dossier: &Path) -> io::Result<String> {
-    for n in 1u32.. {
-        let nom = format!("profils.abime-{n}.json");
-        let cible = dossier.join(&nom);
-        if fs::symlink_metadata(&cible).is_ok() { continue; }
-        insister(|| fs::rename(dossier.join(FICHIER), &cible))?;
-        return Ok(nom);
+    let nom = nom_de_copie(dossier);
+    insister(|| fs::rename(dossier.join(FICHIER), dossier.join(&nom)))?;
+    Ok(nom)
+}
+
+/// Copie le fichier sous un nom libre, sans jamais écraser une copie existante.
+fn garder_copie(dossier: &Path) -> io::Result<PathBuf> {
+    let octets = insister(|| fs::read(dossier.join(FICHIER)))?;
+    let copie = dossier.join(nom_de_copie(dossier));
+    let mut fichier = fs::File::create_new(&copie)?;
+    if let Err(e) = fichier.write_all(&octets).and_then(|()| fichier.sync_all()) {
+        drop(fichier);
+        let _ = fs::remove_file(&copie);
+        return Err(e);
     }
-    Err(ErrorKind::AlreadyExists.into())
+    Ok(copie)
+}
+
+/// Âge à partir duquel un fichier temporaire n'est plus considéré comme en cours d'écriture.
+const AGE_ORPHELIN: Duration = Duration::from_secs(3600);
+
+/// true pour `profils.json.<pid>-<numéro>.tmp`, exactement comme [`ecrire`] les nomme.
+fn est_temporaire(nom: &str) -> bool {
+    let nombre = |s: &str| s.parse::<u32>().is_ok_and(|n| n.to_string() == s);
+    nom.strip_prefix(FICHIER)
+        .and_then(|n| n.strip_prefix('.')?.strip_suffix(".tmp")?.split_once('-'))
+        .is_some_and(|(pid, numero)| nombre(pid) && nombre(numero))
+}
+
+/// Supprime les fichiers temporaires laissés par un arrêt brutal. Un échec est sans gravité.
+fn supprimer_orphelins(dossier: &Path) {
+    for entree in fs::read_dir(dossier).into_iter().flatten().flatten() {
+        if !entree.file_name().to_str().is_some_and(est_temporaire) { continue; }
+        // Relu sur le fichier lui-même : la date donnée par le dossier peut être en retard.
+        let ancien = fs::symlink_metadata(entree.path()).is_ok_and(|m| {
+            m.is_file() && m.modified().is_ok_and(|d| {
+                SystemTime::now().duration_since(d).is_ok_and(|age| age >= AGE_ORPHELIN)
+            })
+        });
+        if ancien { let _ = fs::remove_file(entree.path()); }
+    }
 }
 
 fn ecrire(dossier: &Path, octets: &[u8]) -> io::Result<()> {

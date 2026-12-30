@@ -4,7 +4,10 @@ fn piste(cle: &str, volume: f32, muet: bool) -> Piste {
     Piste { cle: cle.into(), nom: cle.into(), exe: None, niveau: Niveau { volume, muet }, crete: 0.0, active: true }
 }
 fn etat(pistes: &[(&str, f32)]) -> Etat {
-    Etat { pistes: pistes.iter().map(|(c, v)| piste(c, *v, false)).collect(), ..Etat::default() }
+    let general = crate::General {
+        peripherique: "Casque".into(), niveau: Niveau { volume: 0.8, muet: false }, crete: 0.0,
+    };
+    Etat { general: Some(general), pistes: pistes.iter().map(|(c, v)| piste(c, *v, false)).collect(), erreur: None }
 }
 fn erreur(pistes: &[(&str, f32)]) -> Etat { Etat { erreur: Some("panne".into()), ..etat(pistes) } }
 fn volume(cle: &str, volume: f32) -> Commande { Commande::Volume { cle: cle.into(), volume } }
@@ -249,6 +252,25 @@ fn activation_et_suivi() {
     assert!(b.a(9_000, &etat(&[("a.exe", 1.0)])).is_empty());
 }
 
+#[test]
+fn etat_initial_du_moteur_ignore() {
+    // Le moteur met plus de 2 s à lire le premier véritable état.
+    let mut b = Banc::recharge();
+    assert!(b.a(0, &Etat::default()).is_empty());
+    assert!(b.a(5_000, &Etat::default()).is_empty());
+    assert!(b.a(9_000, &etat(&[("a.exe", 0.9)])).is_empty());
+    assert_eq!(b.a(9_100, &etat(&[("a.exe", 0.9), ("b.exe", 0.9)])), [volume("b.exe", 0.5)]);
+    // En cours de route, un tel état ne compte pas comme une absence…
+    let manuel = etat(&[("a.exe", 0.9), ("b.exe", 0.9)]);
+    b.a(10_000, &Etat::default());
+    b.a(15_000, &Etat::default());
+    assert!(b.a(20_000, &manuel).is_empty());
+    // … et n'annule pas une absence déjà confirmée.
+    b.a(21_000, &etat(&[("a.exe", 0.9)]));
+    b.a(24_000, &Etat::default());
+    assert_eq!(b.a(24_100, &manuel), [volume("b.exe", 0.5)]);
+}
+
 // --- Stockage
 
 /// Dossier unique sous target-core, supprimé à la fin du test, même en cas d'échec.
@@ -364,6 +386,51 @@ fn valeurs_nettoyees() {
 }
 
 #[test]
+fn contenu_corrige_copie_avant_reecriture() {
+    // « niveau » au lieu de « niveaux » : le profil Jeu est ignoré au chargement.
+    let contenu = r#"{"version":1,"actif":0,"profils":[
+        {"nom":"A","niveaux":{"a.exe":{"volume":0.5,"muet":false}}},
+        {"nom":"Jeu","niveau":{"b.exe":{"volume":0.3,"muet":false}}}]}"#;
+    let t = Temp::avec("copie", contenu);
+    fs::write(t.0.join("profils.abime-1.json"), "ancien").unwrap();
+    let s = t.stockage();
+    let (p, avertissement) = s.charger();
+    assert_eq!(noms(&p), ["A"]);
+    assert_eq!(t.lire(FICHIER), contenu, "charger ne modifie pas l'original");
+    // Un seul exemplaire, même après plusieurs enregistrements.
+    s.enregistrer(&p).unwrap();
+    s.enregistrer(&trois()).unwrap();
+    assert_eq!(t.fichiers(), ["profils.abime-1.json", "profils.abime-2.json", FICHIER]);
+    assert_eq!(t.lire("profils.abime-1.json"), "ancien");
+    assert_eq!(t.lire("profils.abime-2.json"), contenu);
+    assert!(avertissement.unwrap().contains("profils.abime-2.json"));
+    assert_eq!(s.charger(), (trois(), None));
+}
+
+#[test]
+fn temporaires_orphelins_nettoyes() {
+    let t = Temp::new("orphelins");
+    let poser = |nom: &str, age: u64| {
+        let f = fs::File::create(t.0.join(nom)).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+    };
+    poser("profils.json.1234-0.tmp", 7200);
+    poser("profils.json.4294967295-12.tmp", 7200);
+    let gardes = [
+        "autre.json.1-2.tmp", "profils.json.-1.tmp", "profils.json.1-+2.tmp", "profils.json.1-2-3.tmp",
+        "profils.json.1-2.tmp.bak", "profils.json.12.tmp", "profils.json.a-1.tmp", "profils.json.tmp",
+    ];
+    for nom in gardes { poser(nom, 7200); }
+    // Peut-être en cours d'écriture par une autre instance.
+    poser("profils.json.77-0.tmp", 60);
+    t.stockage().enregistrer(&trois()).unwrap();
+    let mut attendus = gardes.map(str::to_owned).to_vec();
+    attendus.extend([FICHIER.to_owned(), "profils.json.77-0.tmp".to_owned()]);
+    attendus.sort();
+    assert_eq!(t.fichiers(), attendus);
+}
+
+#[test]
 fn actif_invalide_oublie_et_marque_utf8_acceptee() {
     for actif in ["1", "-1", "\"x\""] {
         let t = Temp::avec("actif", &format!(r#"{{"version":1,"actif":{actif},"profils":[{{"nom":"A","niveaux":{{}}}}]}}"#));
@@ -434,6 +501,22 @@ fn fichier_verrouille_par_un_autre_programme() {
         assert_eq!(t.fichiers(), [FICHIER], "aucun fichier temporaire restant");
         assert_eq!(t.lire(FICHIER), avant);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn echec_d_ecriture_sans_copies_accumulees() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let contenu = r#"{"version":1,"actif":null,"profils":[3]}"#;
+    let t = Temp::avec("echec-copie", contenu);
+    let s = t.stockage();
+    let verrou = fs::OpenOptions::new().read(true).share_mode(1).open(t.0.join(FICHIER)).unwrap();
+    for _ in 0..2 { assert!(s.enregistrer(&trois()).is_err()); }
+    drop(verrou);
+    assert_eq!(t.fichiers(), [FICHIER]);
+    assert_eq!(t.lire(FICHIER), contenu);
+    s.enregistrer(&trois()).unwrap();
+    assert_eq!(t.lire("profils.abime-1.json"), contenu);
 }
 
 #[cfg(windows)]
