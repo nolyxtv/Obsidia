@@ -1,0 +1,9 @@
+[package]
+name = "obsidia-audio"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cpal = "0.18.2"
+obsidia-dsp = { path = "../dsp" }
+rtrb = "0.4.1"
