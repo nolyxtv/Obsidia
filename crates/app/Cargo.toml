@@ -2,14 +2,20 @@
 name = "obsidia"
 version = "0.1.0"
 edition = "2021"
+description = "Obsidia, table de mixage pour Windows"
+build = "build.rs"
 
 [[bin]]
 name = "Obsidia"
 path = "src/main.rs"
 
 [dependencies]
-obsidia-dsp = { path = "../dsp" }
-obsidia-audio = { path = "../audio" }
+obsidia-core = { path = "../core" }
+obsidia-mixer = { path = "../mixer" }
+# Sans la feature "persistence" : eframe n'écrit rien dans AppData.
 eframe = "0.38.1"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.158"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+
+[build-dependencies]
+ico = "0.6.0"
+winresource = "0.1.34"

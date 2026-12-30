@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/dsp", "crates/audio", "crates/app"]
+members = ["crates/core", "crates/mixer", "crates/app"]
 
 [profile.dev.package."*"]
 opt-level = 2
